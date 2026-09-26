@@ -1,0 +1,16 @@
+# Firebase Admin SDK service account key — NEVER commit this
+serviceAccountKey.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Env files
+.env
+
+# OS / build noise
+.DS_Store
+build_log.txt
+*.log

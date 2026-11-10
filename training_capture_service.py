@@ -21,7 +21,8 @@ service-account credential is missing, capture is disabled and
 callers get captured=False with a reason instead of a crash, so the
 live API keeps working even without Firestore write access.
 
-Credentials: loads serviceAccountKey.json from this same directory
+Credentials: provided by firebase_app.py (local serviceAccountKey.json,
+or the Cloud Run service identity when deployed)
 (shared with cost_share_service.py -- firebase_admin only ever
 initialises one app per process, guarded below the same way).
 
@@ -32,16 +33,13 @@ Student:  K.T.N. Dewangi | 258216F | University of Moratuwa
 """
 
 import logging
-import os
 
-import firebase_admin
-from firebase_admin import credentials, firestore
+from firebase_admin import firestore
+
+from firebase_app import get_firestore_client, firestore_status
 
 logger = logging.getLogger(__name__)
 
-_SERVICE_ACCOUNT_PATH = os.path.join(
-    os.path.dirname(__file__), "serviceAccountKey.json"
-)
 
 
 class TrainingCaptureService:
@@ -69,28 +67,19 @@ class TrainingCaptureService:
         self._connect()
 
     def _connect(self):
-        """Initialise the Firebase Admin SDK and Firestore client."""
-        if not os.path.exists(_SERVICE_ACCOUNT_PATH):
-            logger.warning(
-                "⚠️  training_capture_service: serviceAccountKey.json not found "
-                "at %s — Firestore capture disabled. Training candidates will "
-                "not be recorded until a valid credential is present.",
-                _SERVICE_ACCOUNT_PATH,
-            )
-            return
-
-        try:
-            if not firebase_admin._apps:
-                cred = credentials.Certificate(_SERVICE_ACCOUNT_PATH)
-                firebase_admin.initialize_app(cred)
-
-            self.db = firestore.client()
-            self.is_connected = True
-            logger.info("✅ training_capture_service: Firestore Admin SDK connected.")
-
-        except Exception as e:
-            logger.warning("⚠️  training_capture_service: Firestore init failed: %s", e)
-            self.is_connected = False
+        """
+        Get the shared Firestore client from firebase_app.py: the local
+        serviceAccountKey.json when present, otherwise the Cloud Run
+        service identity (Application Default Credentials).
+        """
+        self.db = get_firestore_client()
+        self.is_connected = self.db is not None
+        if self.is_connected:
+            logger.info("✅ training_capture_service: Firestore connected (%s).",
+                        firestore_status()["credential_source"])
+        else:
+            logger.warning("⚠️  training_capture_service: Firestore unavailable (%s). Training candidates will not be recorded.",
+                           firestore_status()["reason"])
 
     def capture_training_candidate(self, user_id: str, ride_id: str, features: dict) -> dict:
         """
@@ -106,7 +95,7 @@ class TrainingCaptureService:
             return {
                 "captured": False,
                 "doc_id": None,
-                "reason": "Firestore not connected (missing or invalid serviceAccountKey.json)",
+                "reason": "Firestore not connected (no service account key or default credentials)",
             }
 
         required = (

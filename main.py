@@ -530,6 +530,7 @@ async def health():
         "status": "healthy" if registry.all_available else "degraded",
         "models_loaded": registry.all_available,
         "models": registry.status(),
+        "trust_model_bucket": registry.trust_bucket_status(),
         "firestore": firestore_status(),
         "blockchain_connected": bool(blockchain.is_connected),
         "auth": auth_status(),
@@ -554,6 +555,18 @@ async def get_model(name: Literal["trust", "ride", "cost"]):
     return registry.get(name).public_info()
 
 
+@app.post("/models/trust/refresh")
+async def refresh_trust_model(caller_uid: str | None = Depends(verify_caller)):
+    """
+    Check the model bucket now for a newly promoted trust model, instead
+    of waiting for the next automatic check. Only re-reads the server's
+    own bucket; it accepts no model from the caller. Returns the bucket
+    status and the version being served. On Cloud Run this reaches one
+    instance; the others pick the model up at their next automatic check.
+    """
+    return registry.refresh_trust(force=True)
+
+
 @app.post("/trust/predict", response_model=TrustResponse)
 async def predict_trust(req: TrustRequest):
     """
@@ -565,6 +578,7 @@ async def predict_trust(req: TrustRequest):
     Model: XGBoost, trust_model_v2.0.ipynb (trust-v2.0, 20,000 records) —
     test Accuracy 91.63%, ROC-AUC 0.9734. Full details: GET /models/trust.
     """
+    registry.refresh_trust()      # picks up a promoted model from the bucket (rate-limited; no-op without MODEL_BUCKET)
     m = require_model("trust")
     try:
         features = build_trust_features(req)

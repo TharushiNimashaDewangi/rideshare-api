@@ -1,0 +1,80 @@
+{
+  "model_name": "trip_cost",
+  "model_version": "cost-v2.1",
+  "notebook": "cost_model_v2.1.ipynb",
+  "trained_at_utc": "2026-11-10T08:57:56Z",
+  "algorithm": "XGBoost regressor (tuned with RandomizedSearchCV, scaling inside each CV fold)",
+  "n_rows": 20000,
+  "seed": 42,
+  "split": {
+    "train": 12000,
+    "val": 4000,
+    "test": 4000
+  },
+  "features": [
+    "distance_km",
+    "hour_of_day",
+    "day_of_week",
+    "is_weekend",
+    "is_recurring",
+    "available_seats",
+    "fuel_price_lkr_per_liter",
+    "vehicle_motorbike",
+    "vehicle_three_wheeler",
+    "vehicle_car",
+    "vehicle_van",
+    "vehicle_suv",
+    "is_peak_hour",
+    "log_distance",
+    "distance_x_peak",
+    "distance_x_seats",
+    "distance_x_recurring",
+    "distance_x_fuel_price",
+    "distance_x_motorbike",
+    "distance_x_three_wheeler",
+    "distance_x_car",
+    "distance_x_van",
+    "distance_x_suv"
+  ],
+  "vehicle_types": [
+    "motorbike",
+    "three_wheeler",
+    "car",
+    "van",
+    "suv"
+  ],
+  "training_ranges": {
+    "distance_km": [
+      1.0,
+      220.0
+    ],
+    "available_seats": [
+      1,
+      6
+    ],
+    "fuel_price_lkr_per_liter": [
+      380.0,
+      460.0
+    ]
+  },
+  "best_params": {
+    "subsample": 0.8,
+    "n_estimators": 300,
+    "max_depth": 5,
+    "learning_rate": 0.05,
+    "colsample_bytree": 0.9
+  },
+  "best_cv_mae_lkr": 75.73,
+  "test_metrics": {
+    "MAE (LKR)": 76.92,
+    "RMSE (LKR)": 156.71,
+    "R²": 0.9853,
+    "MAPE (%)": 7.6
+  },
+  "noise_floor_mae_lkr": 69.71,
+  "library_versions": {
+    "scikit-learn": "1.6.1",
+    "xgboost": "3.4.1"
+  },
+  "training_ranges_note": "Range of each input in the 20,000-record training dataset. Inputs outside it are still scored, but the response carries an input warning: the model under-prices trips longer than 220 km."
+}

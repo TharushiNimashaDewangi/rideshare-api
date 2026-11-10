@@ -15,7 +15,8 @@ Uses the Firebase Admin SDK (distinct from the Flutter app's
 client-side SDK) so the backend can write with its own service
 identity, independent of any signed-in user's security rules.
 
-Credentials: loads serviceAccountKey.json from this same directory.
+Credentials: provided by firebase_app.py (local serviceAccountKey.json,
+or the Cloud Run service identity when deployed).
 If that file is missing, Firestore persistence is disabled and
 callers get persisted=False with a reason instead of a crash —
 the same "optional service degrades gracefully" rule this project
@@ -30,16 +31,13 @@ Student:  K.T.N. Dewangi | 258216F | University of Moratuwa
 """
 
 import logging
-import os
 
-import firebase_admin
-from firebase_admin import credentials, firestore
+from firebase_admin import firestore
+
+from firebase_app import get_firestore_client, firestore_status
 
 logger = logging.getLogger(__name__)
 
-_SERVICE_ACCOUNT_PATH = os.path.join(
-    os.path.dirname(__file__), "serviceAccountKey.json"
-)
 
 
 class CostShareService:
@@ -64,30 +62,19 @@ class CostShareService:
         self._connect()
 
     def _connect(self):
-        """Initialise the Firebase Admin SDK and Firestore client."""
-        if not os.path.exists(_SERVICE_ACCOUNT_PATH):
-            logger.warning(
-                "⚠️  cost_share_service: serviceAccountKey.json not found at %s "
-                "— Firestore persistence disabled. Cost-share amounts will "
-                "still be calculated and returned, just not saved.",
-                _SERVICE_ACCOUNT_PATH,
-            )
-            return
-
-        try:
-            # Avoid re-initialising if another module already set up the
-            # default Firebase app in this process.
-            if not firebase_admin._apps:
-                cred = credentials.Certificate(_SERVICE_ACCOUNT_PATH)
-                firebase_admin.initialize_app(cred)
-
-            self.db = firestore.client()
-            self.is_connected = True
-            logger.info("✅ cost_share_service: Firestore Admin SDK connected.")
-
-        except Exception as e:
-            logger.warning("⚠️  cost_share_service: Firestore init failed: %s", e)
-            self.is_connected = False
+        """
+        Get the shared Firestore client from firebase_app.py: the local
+        serviceAccountKey.json when present, otherwise the Cloud Run
+        service identity (Application Default Credentials).
+        """
+        self.db = get_firestore_client()
+        self.is_connected = self.db is not None
+        if self.is_connected:
+            logger.info("✅ cost_share_service: Firestore connected (%s).",
+                        firestore_status()["credential_source"])
+        else:
+            logger.warning("⚠️  cost_share_service: Firestore unavailable (%s). Cost-share amounts will still be calculated and returned, just not saved.",
+                           firestore_status()["reason"])
 
     def persist_cost_shares(self, ride_id: str, match_id: str,
                              allocations: list[dict]) -> dict:
@@ -112,7 +99,7 @@ class CostShareService:
             return {
                 "persisted": False,
                 "doc_ids": [],
-                "reason": "Firestore not connected (missing or invalid serviceAccountKey.json)",
+                "reason": "Firestore not connected (no service account key or default credentials)",
             }
 
         if not allocations:

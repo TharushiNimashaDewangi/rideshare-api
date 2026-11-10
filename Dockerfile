@@ -1,5 +1,6 @@
 # ── Base image ────────────────────────────────────────────────
-FROM python:3.11-slim
+# Python 3.12 matches the Colab training environment; xgboost 3.4.1 needs Python >= 3.12
+FROM python:3.12-slim
 
 # ── Set working directory ─────────────────────────────────────
 WORKDIR /app

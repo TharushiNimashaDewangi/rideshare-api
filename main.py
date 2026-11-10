@@ -3,7 +3,9 @@ Trust-Aware Ride Sharing — FastAPI Backend
 Deployed on Google Cloud Run
 """
 
-from fastapi import FastAPI, HTTPException
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import joblib
@@ -16,6 +18,10 @@ from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 from blockchain_service import blockchain
 from cost_share_service import cost_share_service
 from training_capture_service import training_capture_service
+from fuel_price_service import fuel_price_service
+from model_registry import registry, LoadedModel
+from firebase_app import firestore_status
+from auth_service import verify_caller, auth_status
 
 
 # ── Logging ──────────────────────────────────────────────────
@@ -26,15 +32,21 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="Trust-Aware Ride Sharing API",
     description="AI Microservice for non-commercial P2P ride-sharing. "
-                "Provides trust score prediction, ride match scoring, and Shapley cost allocation.",
-    version="1.0.0"
+                "Provides trust score prediction, ride match scoring, trip cost estimation "
+                "and Shapley cost allocation. Every prediction reports the model version that "
+                "produced it; GET /models describes each model (version, features, thresholds, "
+                "training ranges, test metrics) so any client can use them.",
+    version="2.0.0"
 )
 
-# CORS — allows Flutter app to call this API from any origin
+# CORS — allows any client (the Flutter app, a web client, another service)
+# to call this API. Credentials (cookies) are not used: callers
+# authenticate with an "Authorization: Bearer" header, so
+# allow_credentials stays False, which is the safe setting with "*".
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -43,17 +55,31 @@ app.add_middleware(
 _vader = SentimentIntensityAnalyzer()
 
 # ── Load ML models at startup ─────────────────────────────────
+# Each model (trust, ride matching, trip cost) is loaded independently
+# with its scaler and manifest by model_registry.py. A model that fails
+# to load makes only its own endpoint return HTTP 503; the API still
+# starts and every other endpoint keeps working. The Trip Cost model
+# feeds compute_shapley()'s solo_costs input; it does NOT replace
+# Shapley itself (Shapley stays a provably fair formula, not a learned one).
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
 
-try:
-    trust_model  = joblib.load(os.path.join(MODEL_DIR, "trust_model_xgb.pkl"))
-    trust_scaler = joblib.load(os.path.join(MODEL_DIR, "trust_scaler.pkl"))
-    ride_model   = joblib.load(os.path.join(MODEL_DIR, "ride_model_xgb.pkl"))
-    ride_scaler  = joblib.load(os.path.join(MODEL_DIR, "ride_scaler.pkl"))
-    logger.info("✅ All 4 ML models loaded successfully")
-except Exception as e:
-    logger.error(f"❌ Model loading failed: {e}")
-    raise RuntimeError(f"Model loading failed: {e}")
+if registry.all_available:
+    logger.info("✅ All 3 ML models loaded: " +
+                ", ".join(m.version for m in registry.models.values()))
+else:
+    logger.warning(f"⚠️  Starting with unavailable models: {registry.status()}")
+
+
+def require_model(name: str) -> LoadedModel:
+    """Return a loaded model, or raise HTTP 503 if it could not be loaded."""
+    entry = registry.get(name)
+    if not entry.available:
+        raise HTTPException(
+            status_code=503,
+            detail=f"The {name} model is unavailable on this server ({entry.error}). "
+                   f"Other endpoints are unaffected; see GET /health."
+        )
+    return entry
 
 
 # ════════════════════════════════════════════════════════════
@@ -100,6 +126,9 @@ class TrustResponse(BaseModel):
     trust_label: int
     badge:       str | None
     message:     str
+    model_version:  str = Field("unknown", description="Version of the model that produced this prediction, e.g. trust-v2.0")
+    input_warnings: list[str] = Field(default_factory=list,
+                                      description="Inputs outside the model's training range (prediction is an extrapolation)")
 
 
 class MatchRequest(BaseModel):
@@ -142,6 +171,66 @@ class MatchResponse(BaseModel):
     is_match:         bool
     confidence:       str
     message:          str
+    model_version:    str = Field("unknown", description="Version of the model that produced this prediction, e.g. ride-v2.1")
+    input_warnings:   list[str] = Field(default_factory=list,
+                                        description="Inputs outside the model's training range (prediction is an extrapolation)")
+
+
+class CostPredictRequest(BaseModel):
+    """
+    Input features for one route leg's standalone trip-cost estimate.
+    Called once for the driver's own full route, and once per
+    passenger for their own pickup-to-dropoff segment -- the SAME
+    trained model, reused for any leg (this is the model whose
+    value lies in being trainable/reusable, independent of which
+    leg or which app calls it).
+
+    v2 (vehicle-aware): vehicle_type and fuel_price_lkr_per_liter
+    were added so the predicted cost reflects the driver's actual
+    vehicle and the fuel price in effect for this trip, instead of
+    a flat per-km rate -- see cost_model_training/train_cost_model.py
+    for the full methodology. fuel_price_lkr_per_liter is expected
+    to come from GET /fuel-price/current, called once by the client
+    before publishing a ride or loading a ride's cost breakdown.
+    """
+    distance_km:     float = Field(..., ge=0.0, description="Leg distance in km (Haversine)")
+    hour_of_day:     int   = Field(..., ge=0, le=23, description="Departure hour, 0-23")
+    day_of_week:     int   = Field(..., ge=1, le=7, description="ISO weekday, 1=Mon..7=Sun")
+    is_recurring:    int   = Field(..., ge=0, le=1, description="1 if this is a weekly recurring ride")
+    available_seats: int  = Field(..., ge=1, le=8, description="Vehicle capacity offered by driver")
+    vehicle_type:    Literal["motorbike", "three_wheeler", "car", "van", "suv"] = Field(
+        ..., description="Driver's registered vehicle type"
+    )
+    fuel_price_lkr_per_liter: float = Field(
+        ..., gt=0.0, description="Current fuel price in LKR/litre, from GET /fuel-price/current"
+    )
+
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "distance_km": 18.5,
+                "hour_of_day": 8,
+                "day_of_week": 2,
+                "is_recurring": 0,
+                "available_seats": 3,
+                "vehicle_type": "car",
+                "fuel_price_lkr_per_liter": 434.0
+            }
+        }
+
+
+class CostPredictResponse(BaseModel):
+    predicted_cost_lkr: float
+    message:            str
+    model_version:      str = Field("unknown", description="Version of the model that produced this prediction, e.g. cost-v2.1")
+    input_warnings:     list[str] = Field(default_factory=list,
+                                          description="Inputs outside the model's training range (prediction is an extrapolation)")
+
+
+class FuelPriceResponse(BaseModel):
+    price_lkr_per_liter: float
+    source:              str    # "live" | "cached" | "fallback"
+    fetched_at:          float | None = None
 
 
 class ShapleyPassenger(BaseModel):
@@ -297,6 +386,58 @@ def build_match_features(req: MatchRequest) -> np.ndarray:
     return np.array(features).reshape(1, -1)
 
 
+_COST_PEAK_HOURS = {7, 8, 9, 17, 18, 19}
+
+# Fixed category order -- MUST exactly match
+# cost_model_training/train_cost_model.py's VEHICLE_TYPES list/order.
+_COST_VEHICLE_TYPES = ["motorbike", "three_wheeler", "car", "van", "suv"]
+
+
+def build_cost_features(req: CostPredictRequest) -> np.ndarray:
+    """
+    Build the 23-feature vector for the Trip Cost Estimation Model (v2).
+    Must exactly match cost_model_training/train_cost_model.py's
+    build_cost_features() -- same engineered features, same order.
+    is_weekend is derived from day_of_week here rather than asked of
+    the caller, so Flutter only ever has to send the raw day/time it
+    already has.
+
+    v2: vehicle_type is one-hot encoded (fixed _COST_VEHICLE_TYPES
+    order) and fuel_price_lkr_per_liter is a new raw feature, each
+    with a distance interaction term -- see the training script's
+    module docstring for why (the model recovers the vehicle-type-
+    and fuel-price-dependent per-km rate from these alone; it is
+    never given the efficiency table directly).
+    """
+    distance_km      = req.distance_km
+    hour_of_day      = req.hour_of_day
+    day_of_week      = req.day_of_week
+    is_weekend       = 1 if day_of_week >= 6 else 0
+    is_recurring     = req.is_recurring
+    available_seats  = req.available_seats
+    fuel_price       = req.fuel_price_lkr_per_liter
+
+    vehicle_onehot = [1.0 if req.vehicle_type == vt else 0.0 for vt in _COST_VEHICLE_TYPES]
+
+    is_peak_hour         = 1 if hour_of_day in _COST_PEAK_HOURS else 0
+    log_distance          = np.log1p(distance_km)
+    distance_x_peak        = distance_km * is_peak_hour
+    distance_x_seats       = distance_km * available_seats
+    distance_x_recurring   = distance_km * is_recurring
+    distance_x_fuel_price  = distance_km * fuel_price
+    distance_x_vehicle     = [distance_km * v for v in vehicle_onehot]
+
+    features = [
+        distance_km, hour_of_day, day_of_week, is_weekend,
+        is_recurring, available_seats, fuel_price,
+        *vehicle_onehot,
+        is_peak_hour, log_distance, distance_x_peak,
+        distance_x_seats, distance_x_recurring, distance_x_fuel_price,
+        *distance_x_vehicle,
+    ]
+    return np.array(features).reshape(1, -1)
+
+
 def compute_shapley(passengers: list, total_cost: float,
                     solo_costs: dict, max_exact: int = 6,
                     approx_samples: int = 2000) -> dict:
@@ -368,17 +509,49 @@ def compute_shapley(passengers: list, total_cost: float,
 async def root():
     return {
         "service": "Trust-Aware Ride Sharing API",
+        "api_version": app.version,
         "researcher": "K.T.N. Dewangi, 258216F, University of Moratuwa",
-        "models": ["trust_model_xgb", "ride_model_xgb"],
+        "models": {name: m.version for name, m in registry.models.items()},
         "docs": "/docs",
+        "model_catalogue": "/models",
         "status": "running"
     }
 
 
 @app.get("/health")
 async def health():
-    """Health check — used by Cloud Run to verify the container is alive."""
-    return {"status": "healthy", "models_loaded": True}
+    """
+    Health check — used by Cloud Run to verify the container is alive.
+    Always returns HTTP 200 while the process is running; `status` is
+    "healthy" when all three models are loaded and "degraded" when one
+    or more are unavailable (their endpoints then return HTTP 503).
+    """
+    return {
+        "status": "healthy" if registry.all_available else "degraded",
+        "models_loaded": registry.all_available,
+        "models": registry.status(),
+        "firestore": firestore_status(),
+        "blockchain_connected": bool(blockchain.is_connected),
+        "auth": auth_status(),
+    }
+
+
+@app.get("/models")
+async def list_models():
+    """
+    Model catalogue for client developers. For each of the three models:
+    endpoint, version, algorithm, training date, features in input order,
+    thresholds, training ranges, test metrics and library versions.
+    A new client can use this, together with /docs, to call the models
+    without reading the source code.
+    """
+    return {"models": [m.public_info() for m in registry.models.values()]}
+
+
+@app.get("/models/{name}")
+async def get_model(name: Literal["trust", "ride", "cost"]):
+    """Details of one model: trust, ride or cost."""
+    return registry.get(name).public_info()
 
 
 @app.post("/trust/predict", response_model=TrustResponse)
@@ -389,13 +562,16 @@ async def predict_trust(req: TrustRequest):
     Returns trust_score [0–1] and trust_tier (high / medium / low).
     Called by Flutter after each completed trip to refresh the user's trust badge.
 
-    Model: XGBoost (Notebook 1) — Accuracy 92.60%, ROC-AUC 0.9733
+    Model: XGBoost, trust_model_v2.0.ipynb (trust-v2.0, 20,000 records) —
+    test Accuracy 91.63%, ROC-AUC 0.9734. Full details: GET /models/trust.
     """
+    m = require_model("trust")
     try:
         features = build_trust_features(req)
-        scaled   = trust_scaler.transform(features)
-        prob     = float(trust_model.predict_proba(scaled)[0][1])
-        label    = int(trust_model.predict(scaled)[0])
+        scaled   = m.scaler.transform(features)
+        prob     = float(m.model.predict_proba(scaled)[0][1])
+        label    = int(m.model.predict(scaled)[0])
+        warnings = m.check_ranges(req.model_dump())
 
         if prob >= 0.70:
             tier = "high"
@@ -416,7 +592,9 @@ async def predict_trust(req: TrustRequest):
             trust_tier=tier,
             trust_label=label,
             badge=badge,
-            message=msg
+            message=msg,
+            model_version=m.version,
+            input_warnings=warnings,
         )
     except Exception as e:
         logger.error(f"Trust prediction error: {e}")
@@ -433,13 +611,19 @@ async def predict_match(req: MatchRequest):
     not post-match filters. The overlap_x_trust interaction feature
     encodes route quality × mutual trust as a unified signal.
 
-    Model: XGBoost (Notebook 2) — Accuracy 96.20%, ROC-AUC 0.9943
+    Model: XGBoost, ride_matching_v2.1.ipynb (ride-v2.1, 20,000 records,
+    trained on trust scores from the Trust Prediction Model) — test
+    Accuracy 95.85%, ROC-AUC 0.9939. Full details: GET /models/ride.
     """
+    m = require_model("ride")
     try:
         features = build_match_features(req)
-        scaled   = ride_scaler.transform(features)
-        prob     = float(ride_model.predict_proba(scaled)[0][1])
-        is_match = prob >= 0.55#For a non-commercial system where strangers share cars, 0.55 is more appropriate than 0.50. It is a safety-first design choice you can justify with Hartl et al. [1] in your thesis.
+        scaled   = m.scaler.transform(features)
+        prob     = float(m.model.predict_proba(scaled)[0][1])
+        # 0.55 rather than 0.50: a safety-first threshold for a
+        # non-commercial system in which strangers share a car.
+        is_match = prob >= 0.55
+        warnings = m.check_ranges(req.model_dump())
 
         if prob >= 0.75:
             confidence = "high"
@@ -461,11 +645,71 @@ async def predict_match(req: MatchRequest):
             match_percentage=f"{prob*100:.1f}%",
             is_match=is_match,
             confidence=confidence,
-            message=msg
+            message=msg,
+            model_version=m.version,
+            input_warnings=warnings,
         )
     except Exception as e:
         logger.error(f"Match prediction error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/cost/predict", response_model=CostPredictResponse)
+async def predict_cost(req: CostPredictRequest):
+    """
+    Predict a realistic standalone ("solo") trip cost in LKR for one
+    route leg.
+
+    Called once per participant in a ride -- the driver's own full
+    route, and each passenger's own pickup-to-dropoff segment -- to
+    supply /shapley/calculate's solo_cost_lkr input, replacing the
+    Flutter app's previous flat distance-proportion heuristic with a
+    trained, reusable estimate. Does NOT perform the cost split
+    itself -- Shapley value is a provably-fair allocation formula,
+    not something to learn; see /shapley/calculate for that step.
+
+    Model: XGBoost, cost_model_v2.1.ipynb (cost-v2.1, vehicle-aware,
+    20,000 records) — test MAE 76.92 LKR, R² 0.9853, MAPE 7.6%
+    (noise floor MAE 69.71 LKR). Full details: GET /models/cost.
+    """
+    m = require_model("cost")
+    try:
+        features  = build_cost_features(req)
+        scaled    = m.scaler.transform(features)
+        predicted = max(float(m.model.predict(scaled)[0]), 0.0)
+        warnings  = m.check_ranges(req.model_dump())
+
+        logger.info(f"Cost prediction: distance={req.distance_km}km -> LKR {predicted:.2f}")
+
+        return CostPredictResponse(
+            predicted_cost_lkr=round(predicted, 2),
+            message=f"Estimated solo trip cost for a {req.distance_km:.1f}km leg.",
+            model_version=m.version,
+            input_warnings=warnings,
+        )
+    except Exception as e:
+        logger.error(f"Cost prediction error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/fuel-price/current", response_model=FuelPriceResponse)
+async def get_current_fuel_price():
+    """
+    Current fuel price signal for /cost/predict's fuel_price_lkr_per_liter
+    input (call this first, then pass its price_lkr_per_liter straight
+    through to /cost/predict).
+
+    No official free Sri-Lanka-specific retail fuel-price API exists
+    (see fuel_price_service.py's module docstring for the full design
+    rationale). This calls a live global crude-oil API and uses it to
+    nudge a documented local base rate -- a disclosed proxy signal,
+    not an authoritative local price. Degrades gracefully: a missing
+    API key, a failed call, or a malformed response never raises --
+    it falls back to the last cached value, then to the documented
+    base rate, and `source` always tells the caller which one it got.
+    """
+    result = fuel_price_service.get_current_price_lkr_per_liter()
+    return FuelPriceResponse(**result)
 
 
 @app.post("/shapley/calculate", response_model=ShapleyResponse)
@@ -530,7 +774,8 @@ async def calculate_shapley(req: ShapleyRequest):
 
 
 @app.post("/rides/{ride_id}/cost-share", response_model=RideCostShareResponse)
-async def calculate_and_persist_cost_share(ride_id: str, req: RideCostShareRequest):
+async def calculate_and_persist_cost_share(ride_id: str, req: RideCostShareRequest,
+                                           caller_uid: str | None = Depends(verify_caller)):
     """
     Calculate Shapley-value cost allocation for a completed ride AND
     persist it to the `cost_shares` Firestore collection.
@@ -542,7 +787,7 @@ async def calculate_and_persist_cost_share(ride_id: str, req: RideCostShareReque
     participant, keyed to ride_id, once a ride is complete — giving the
     fairness layer a durable, queryable record instead of a number that
     is shown once and discarded. If Firestore is unavailable (e.g. no
-    serviceAccountKey.json on this machine), the allocation is still
+    Firestore credentials on this machine), the allocation is still
     calculated and returned correctly; only `persisted` is false.
 
     Reference: Dreyfuss & Nisan [24], Lu & Quadrifoglio [22]
@@ -663,7 +908,8 @@ class TrainingCandidateResponse(BaseModel):
 
 
 @app.post("/users/{user_id}/training-candidate", response_model=TrainingCandidateResponse)
-async def submit_training_candidate(user_id: str, req: TrainingCandidateRequest):
+async def submit_training_candidate(user_id: str, req: TrainingCandidateRequest,
+                                    caller_uid: str | None = Depends(verify_caller)):
     """
     Capture stage of the continuous retraining pipeline. Called once a
     rating has been submitted for a ride (Flutter: rate_ride_screen.dart,
@@ -833,7 +1079,8 @@ async def blockchain_status():
 
 
 @app.post("/blockchain/record-ride")
-async def record_ride_on_blockchain(req: RecordRideRequest):
+async def record_ride_on_blockchain(req: RecordRideRequest,
+                                    caller_uid: str | None = Depends(verify_caller)):
     """
     Record a completed ride on the blockchain.
     Called after ride is confirmed complete by both parties.
@@ -857,7 +1104,8 @@ async def record_ride_on_blockchain(req: RecordRideRequest):
 
 
 @app.post("/blockchain/submit-rating")
-async def submit_rating_on_blockchain(req: SubmitRatingRequest):
+async def submit_rating_on_blockchain(req: SubmitRatingRequest,
+                                      caller_uid: str | None = Depends(verify_caller)):
     """
     Submit an immutable rating on the blockchain.
     Validates that:
@@ -888,7 +1136,8 @@ async def submit_rating_on_blockchain(req: SubmitRatingRequest):
 
 
 @app.post("/blockchain/record-trust")
-async def record_trust_on_blockchain(req: RecordTrustRequest):
+async def record_trust_on_blockchain(req: RecordTrustRequest,
+                                     caller_uid: str | None = Depends(verify_caller)):
     """
     Record a trust score update on the TrustLedger blockchain.
     Creates immutable audit trail of trust score evolution.
